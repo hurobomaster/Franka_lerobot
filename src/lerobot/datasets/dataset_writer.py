@@ -614,17 +614,19 @@ class DatasetWriter:
         """
         if getattr(self, "_finalized", False):
             return
-        # 1. Wait for async image writes to complete, then stop
-        if self.image_writer is not None:
-            self.image_writer.wait_until_done()
-            self.image_writer.stop()
-            self.image_writer = None
-        # 2. Flush pending video encoding (streaming or batch)
-        self.flush_pending_videos()
-        # 3. Close own parquet writer
-        self.close_writer()
-        # 4. Finalize metadata (idempotent)
-        self._meta.finalize()
+        try:
+            # 1. Wait for async image writes to complete, then stop
+            if self.image_writer is not None:
+                self.image_writer.wait_until_done()
+                self.image_writer.stop()
+                self.image_writer = None
+            # 2. Flush pending video encoding (streaming or batch)
+            self.flush_pending_videos()
+        finally:
+            # 3. Close own parquet writer — always run even if video flushing throws
+            self.close_writer()
+            # 4. Finalize metadata (idempotent)
+            self._meta.finalize()
         self._finalized = True
 
     def __del__(self):

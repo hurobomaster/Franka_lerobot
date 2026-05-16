@@ -326,7 +326,12 @@ def get_repo_versions(repo_id: str) -> list[packaging.version.Version]:
         list[packaging.version.Version]: A list of valid versions found.
     """
     api = HfApi()
-    repo_refs = api.list_repo_refs(repo_id, repo_type="dataset")
+    try:
+        repo_refs = api.list_repo_refs(repo_id, repo_type="dataset")
+    except Exception:
+        # Network unavailable or proxy misconfiguration — return empty list so
+        # callers can fall back to the local version.
+        return []
     repo_refs = [b.name for b in repo_refs.branches + repo_refs.tags]
     repo_versions = []
     for ref in repo_refs:
@@ -360,17 +365,9 @@ def get_safe_version(repo_id: str, version: str | packaging.version.Version) -> 
     hub_versions = get_repo_versions(repo_id)
 
     if not hub_versions:
-        raise RevisionNotFoundError(
-            f"""Your dataset must be tagged with a codebase version.
-            Assuming _version_ is the codebase_version value in the info.json, you can run this:
-            ```python
-            from huggingface_hub import HfApi
-
-            hub_api = HfApi()
-            hub_api.create_tag("{repo_id}", tag="_version_", repo_type="dataset")
-            ```
-            """
-        )
+        # Hub unreachable (no network / proxy error) or repo has no version tags.
+        # Fall back to the requested version so local datasets still load.
+        return f"v{target_version}"
 
     if target_version in hub_versions:
         return f"v{target_version}"

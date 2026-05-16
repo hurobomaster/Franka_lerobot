@@ -268,13 +268,18 @@ class RealSenseCamera(Camera):
             )
 
         if len(found_devices) > 1:
-            serial_numbers = [dev["serial_number"] for dev in found_devices]
+            serial_numbers = [str(dev.get("serial_number", dev.get("id", "UNKNOWN"))) for dev in found_devices]
             raise ValueError(
                 f"Multiple RealSense cameras found with name '{name}'. "
                 f"Please use a unique serial number instead. Found SNs: {serial_numbers}"
             )
 
-        serial_number = str(found_devices[0]["serial_number"])
+        serial_number = str(found_devices[0].get("serial_number", found_devices[0].get("id")))
+        if not serial_number or serial_number == "None":
+            raise ValueError(
+                f"RealSense camera '{name}' did not expose a serial number. "
+                f"Camera info: {found_devices[0]}"
+            )
         return serial_number
 
     def _configure_rs_pipeline_config(self, rs_config: Any) -> None:
@@ -521,7 +526,11 @@ class RealSenseCamera(Camera):
             self.stop_event.set()
 
         if self.thread is not None and self.thread.is_alive():
-            self.thread.join(timeout=2.0)
+            # _read_from_hardware() can block up to 10s in try_wait_for_frames.
+            # Wait slightly longer to avoid stopping the pipeline while the C++ call is still active.
+            self.thread.join(timeout=12.0)
+            if self.thread.is_alive():
+                logger.warning(f"{self} read thread did not stop within timeout; continuing shutdown carefully.")
 
         self.thread = None
         self.stop_event = None
