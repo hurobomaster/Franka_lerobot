@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import logging
+import os
 import sys
 from functools import cached_property
 from pathlib import Path
@@ -64,6 +65,8 @@ def _load_franky_modules():
             Gripper,
             JointMotion,
             JointVelocityMotion,
+            RealtimeConfig,
+            RealtimeException,
             RelativeDynamicsFactor,
             Robot as FrankyRobot,
             Twist,
@@ -76,6 +79,8 @@ def _load_franky_modules():
             "Gripper": Gripper,
             "JointMotion": JointMotion,
             "JointVelocityMotion": JointVelocityMotion,
+            "RealtimeConfig": RealtimeConfig,
+            "RealtimeException": RealtimeException,
             "RelativeDynamicsFactor": RelativeDynamicsFactor,
             "FrankyRobot": FrankyRobot,
             "Twist": Twist,
@@ -112,9 +117,34 @@ class FrankaRobot(Robot):
         self.robot = None
         self.gripper = None
         self.cameras = make_cameras_from_configs(config.cameras)
+        self._realtime_disabled_runtime = False
 
         self.last_gripper_target_width = None
         self.gripper_runtime_max_width = None
+
+    def _is_realtime_scheduling_error(self, err: Exception) -> bool:
+        msg = str(err).lower()
+        return (
+            "unable to set realtime scheduling" in msg
+            or "does not have realtime capabilities" in msg
+        )
+
+    def _reconnect_robot_ignore_realtime(self) -> None:
+        FrankyRobot = _FRANKY_MODULES["FrankyRobot"]
+        RealtimeConfig = _FRANKY_MODULES["RealtimeConfig"]
+        RelativeDynamicsFactor = _FRANKY_MODULES["RelativeDynamicsFactor"]
+
+        try:
+            if self.robot is not None:
+                self.robot.stop()
+        except Exception:
+            pass
+
+        self.robot = FrankyRobot(self.config.ip_address, realtime_config=RealtimeConfig.Ignore)
+        self.robot.recover_from_errors()
+        self.robot.relative_dynamics_factor = RelativeDynamicsFactor(self.config.relative_dynamics_factor)
+        self._realtime_disabled_runtime = True
+        logger.warning("Switched Franka robot connection to RealtimeConfig.Ignore after realtime error")
 
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
@@ -161,11 +191,61 @@ class FrankaRobot(Robot):
 
         FrankyRobot = _FRANKY_MODULES["FrankyRobot"]
         Gripper = _FRANKY_MODULES["Gripper"]
+        RealtimeConfig = _FRANKY_MODULES["RealtimeConfig"]
+        RealtimeException = _FRANKY_MODULES["RealtimeException"]
         RelativeDynamicsFactor = _FRANKY_MODULES["RelativeDynamicsFactor"]
 
         try:
-            self.robot = FrankyRobot(self.config.ip_address)
+            # Attempt realtime scheduling by default for optimal control performance.
+            # Set FRANKA_REALTIME_DISABLE=1 to disable realtime mode if permissions are unavailable.
+            disable_realtime = os.getenv("FRANKA_REALTIME_DISABLE", "0").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+
+            if disable_realtime:
+                # Explicitly requested non-realtime mode
+                logger.info("Realtime scheduling disabled via FRANKA_REALTIME_DISABLE")
+                self.robot = FrankyRobot(self.config.ip_address, realtime_config=RealtimeConfig.Ignore)
+            else:
+                # Try realtime scheduling first, with fallback to Ignore if permissions denied
+                try:
+                    logger.info("Attempting realtime scheduling (RealtimeConfig.Enforce)...")
+                    self.robot = FrankyRobot(self.config.ip_address)  # Default is Enforce
+                except RealtimeException as rt_err:
+                    if "unable to set realtime scheduling" not in str(rt_err).lower():
+                        raise
+                    logger.warning(
+                        "Realtime scheduling unavailable (permission denied), falling back to non-realtime mode: %s",
+                        rt_err,
+                    )
+                    self.robot = FrankyRobot(self.config.ip_address, realtime_config=RealtimeConfig.Ignore)
+
             self.robot.recover_from_errors()
+
+            # Test realtime scheduling by attempting a state read
+            # If realtime scheduling fails, catch and retry with Ignore mode
+            if not disable_realtime:
+                try:
+                    logger.info("Testing realtime scheduling with robot state read...")
+                    _ = self.robot.state
+                except RealtimeException as rt_err:
+                    if "unable to set realtime scheduling" in str(rt_err).lower():
+                        logger.warning(
+                            "Realtime scheduling failed during operation, reconnecting with Ignore mode: %s",
+                            rt_err,
+                        )
+                        # Disconnect and reconnect with Ignore mode
+                        try:
+                            self.robot.disconnect()
+                        except Exception:
+                            pass
+                        self.robot = FrankyRobot(self.config.ip_address, realtime_config=RealtimeConfig.Ignore)
+                        self.robot.recover_from_errors()
+                    else:
+                        raise
 
             # Set dynamics factor for safety
             self.robot.relative_dynamics_factor = RelativeDynamicsFactor(
@@ -188,7 +268,16 @@ class FrankaRobot(Robot):
 
         except Exception as e:
             logger.error(f"Failed to connect to Franka: {e}")
-            self.disconnect()
+            # Clean up any partially initialized resources without going through
+            # the public disconnect() path, which requires a fully connected robot.
+            for cam in self.cameras.values():
+                try:
+                    if cam.is_connected:
+                        cam.disconnect()
+                except Exception:
+                    pass
+            self.robot = None
+            self.gripper = None
             raise
 
     @check_if_not_connected
@@ -284,13 +373,20 @@ class FrankaRobot(Robot):
         JointVelocityMotion = _FRANKY_MODULES["JointVelocityMotion"]
         Duration = _FRANKY_MODULES["Duration"]
 
+        motion = JointVelocityMotion(
+            velocities.tolist(),
+            duration=Duration(self.config.joint_velocity_duration_ms),
+        )
+
         try:
-            motion = JointVelocityMotion(
-                velocities.tolist(),
-                duration=Duration(self.config.joint_velocity_duration_ms),
-            )
             self.robot.move(motion, asynchronous=True)
+            return
         except Exception as e:
+            if self._is_realtime_scheduling_error(e) and not self._realtime_disabled_runtime:
+                logger.warning("Realtime error during joint velocity command, retrying in Ignore mode: %s", e)
+                self._reconnect_robot_ignore_realtime()
+                self.robot.move(motion, asynchronous=True)
+                return
             logger.error(f"Error sending joint velocity command: {e}")
             raise
 
@@ -307,7 +403,16 @@ class FrankaRobot(Robot):
         except Exception:
             pass
 
-        self.robot.move(JointMotion([float(v) for v in home_joints]))
+        motion = JointMotion([float(v) for v in home_joints])
+        try:
+            self.robot.move(motion)
+        except Exception as e:
+            if self._is_realtime_scheduling_error(e) and not self._realtime_disabled_runtime:
+                logger.warning("Realtime error during move_to_home, retrying in Ignore mode: %s", e)
+                self._reconnect_robot_ignore_realtime()
+                self.robot.move(motion)
+                return
+            raise
 
     def _send_gripper_target_width(self, target_width: float) -> None:
         """
