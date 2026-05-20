@@ -126,6 +126,54 @@ def visualize_dataset(
     spawn_local_viewer = mode == "local" and not save
     rr.init(f"{repo_id}/episode_{episode_index}", spawn=spawn_local_viewer)
 
+    # 设置蓝图：自动组织标量和图像到独立视图
+    try:
+        from rerun.blueprint import Blueprint, TimeSeriesView, Spatial2DView, Grid, Vertical, Horizontal
+
+        camera_keys = dataset.meta.camera_keys if hasattr(dataset.meta, "camera_keys") else []
+
+        # 从 feature names 获取关节/夹爪和触觉的标签
+        state_names = dataset.features.get("observation.state", {}).get("names", [])
+        joint_names = state_names[:7]    # joint_1..7
+        gripper_name = state_names[7:8]  # gripper_width
+        tactile_names = state_names[8:]  # tactile_Fz, tactile_Mx, tactile_My
+
+        action_view = TimeSeriesView(origin="/", name="Action", contents=["action/**"])
+        joints_view = TimeSeriesView(
+            origin="/", name="State (Joints)",
+            contents=[f"state/{n}" for n in joint_names],
+        )
+        gripper_view = TimeSeriesView(
+            origin="/", name="Gripper",
+            contents=[f"state/{n}" for n in gripper_name],
+        )
+        tactile_view = TimeSeriesView(
+            origin="/", name="State (Tactile)",
+            contents=[f"state/{n}" for n in tactile_names],
+        )
+
+        if camera_keys:
+            camera_grid = Grid(*[Spatial2DView(origin=cam_key, name=cam_key.split("/")[-1]) for cam_key in camera_keys])
+            blueprint = Blueprint(
+                Vertical(
+                    Horizontal(action_view, joints_view, column_shares=[1, 1]),
+                    Horizontal(gripper_view, tactile_view, column_shares=[1, 1]),
+                    camera_grid,
+                    row_shares=[2, 1, 1],
+                )
+            )
+        else:
+            blueprint = Blueprint(
+                Vertical(
+                    Horizontal(action_view, joints_view, column_shares=[1, 1]),
+                    Horizontal(gripper_view, tactile_view, column_shares=[1, 1]),
+                    row_shares=[2, 1],
+                )
+            )
+        rr.send_blueprint(blueprint)
+    except Exception as bp_exc:
+        print(f"[WARN] 蓝图设置失败（不影响数据记录）: {bp_exc}")
+
     # Manually call python garbage collector after `rr.init` to avoid hanging in a blocking flush
     # when iterating on a dataloader with `num_workers` > 0
     # TODO(rcadene): remove `gc.collect` when rerun version 0.16 is out, which includes a fix
@@ -155,13 +203,17 @@ def visualize_dataset(
 
             # display each dimension of action space (e.g. actuators command)
             if ACTION in batch:
+                action_names = dataset.features.get(ACTION, {}).get("names", None)
                 for dim_idx, val in enumerate(batch[ACTION][i]):
-                    rr.log(f"{ACTION}/{dim_idx}", rr.Scalars(val.item()))
+                    label = action_names[dim_idx] if action_names and dim_idx < len(action_names) else str(dim_idx)
+                    rr.log(f"{ACTION}/{label}", rr.Scalars(val.item()))
 
             # display each dimension of observed state space (e.g. agent position in joint space)
             if OBS_STATE in batch:
+                state_names = dataset.features.get(OBS_STATE, {}).get("names", None)
                 for dim_idx, val in enumerate(batch[OBS_STATE][i]):
-                    rr.log(f"state/{dim_idx}", rr.Scalars(val.item()))
+                    label = state_names[dim_idx] if state_names and dim_idx < len(state_names) else str(dim_idx)
+                    rr.log(f"state/{label}", rr.Scalars(val.item()))
 
             if DONE in batch:
                 rr.log(DONE, rr.Scalars(batch[DONE][i].item()))
@@ -170,7 +222,7 @@ def visualize_dataset(
                 rr.log(REWARD, rr.Scalars(batch[REWARD][i].item()))
 
             if "next.success" in batch:
-                rr.log("next.success", rr.Scalars(batch["next.success"][i].item()))
+                rr.log("next.success", rr.SCalars(batch["next.success"][i].item()))
 
     if mode == "local" and save:
         # save .rrd locally
